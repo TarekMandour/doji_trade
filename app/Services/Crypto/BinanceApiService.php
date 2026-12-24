@@ -1,9 +1,9 @@
 <?php
 
-namespace App\Services\Crypto;
+namespace App\\Services\\Crypto;
 
-use Illuminate\Http\Client\PendingRequest;
-use Illuminate\Support\Facades\Http;
+use Illuminate\\Http\\Client\\PendingRequest;
+use Illuminate\\Support\\Facades\\Http;
 use RuntimeException;
 
 class BinanceApiService
@@ -12,23 +12,42 @@ class BinanceApiService
 
     private function client(): PendingRequest
     {
-        return Http::baseUrl(self::BASE_URL)->acceptJson()->timeout(30)->connectTimeout(10)->retry(2, 300, throw: false);
+        return Http::baseUrl(self::BASE_URL)
+            ->acceptJson()
+            ->timeout(90)
+            ->connectTimeout(15)
+            ->retry(3, 500, throw: false);
     }
 
     private function get(string $endpoint, array $query = []): array
     {
         $response = $this->client()->get($endpoint, $query);
+
         if (!$response->successful()) {
             throw new RuntimeException('Binance API error (' . $response->status() . '): ' . $response->body());
         }
+
         $data = $response->json();
-        if (!is_array($data)) throw new RuntimeException('Binance returned an invalid JSON response.');
+
+        if (!is_array($data)) {
+            throw new RuntimeException('Binance returned an invalid JSON response.');
+        }
+
         return $data;
     }
 
+    /**
+     * Return only active symbols with Spot permission.
+     * Filtering at Binance avoids downloading the full exchange catalogue
+     * (including margin/leveraged and inactive markets) on every sync.
+     */
     public function getSpotExchangeInfo(): array
     {
-        return $this->get('/api/v3/exchangeInfo');
+        return $this->get('/api/v3/exchangeInfo', [
+            'permissions' => 'SPOT',
+            'symbolStatus' => 'TRADING',
+            'showPermissionSets' => 'false',
+        ]);
     }
 
     public function get24HourTicker(string $symbol): array
