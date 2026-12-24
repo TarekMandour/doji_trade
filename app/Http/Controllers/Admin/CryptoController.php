@@ -1,68 +1,133 @@
 <?php
 
-namespace App\Http\Controllers\Admin;
+namespace App\\Http\\Controllers\\Admin;
 
-use App\Http\Controllers\Controller;
-use App\Models\CryptoAsset;
-use App\Models\CryptoScanRun;
-use App\Models\CryptoWatchlist;
-use App\Services\Crypto\CryptoJsonStorageService;
-use App\Services\Crypto\CryptoScanService;
-use App\Services\Crypto\SwingEligibilityJsonStorage;
-use Illuminate\Http\Request;
-use Illuminate\Validation\Rule;
+use App\\Http\\Controllers\\Controller;
+use App\\Models\\CryptoAsset;
+use App\\Models\\CryptoScanRun;
+use App\\Models\\CryptoWatchlist;
+use App\\Services\\Crypto\\CryptoJsonStorageService;
+use App\\Services\\Crypto\\CryptoScanService;
+use Illuminate\\Http\\Request;
+use Illuminate\\Validation\\Rule;
 use Throwable;
 
 class CryptoController extends Controller
 {
-    public function index(SwingEligibilityJsonStorage $swing)
+    public function index()
     {
-        $snapshot = $swing->readAssets();
-        $symbols = collect($snapshot['eligible_assets'] ?? [])->pluck('symbol')->filter()->values();
-        $assets = CryptoAsset::whereIn('symbol', $symbols)->where('status', 'TRADING')->orderBy('symbol')->get();
-        return view('admin.crypto.index', ['watchlists' => CryptoWatchlist::withCount('assets')->latest()->get(), 'assets' => $assets, 'runs' => CryptoScanRun::with('watchlist')->latest()->limit(30)->get(), 'assetCount' => $assets->count(), 'swingVolumes' => collect($snapshot['eligible_assets'] ?? [])->keyBy('symbol')->map(fn($row) => (float) ($row['volume_24h_usdt'] ?? 0)), 'swingProgress' => $swing->readProgress()]);
+        return view('admin.crypto.index', [
+            'watchlists' => CryptoWatchlist::withCount('assets')->latest()->get(),
+            'assets' => CryptoAsset::where('status', 'TRADING')
+                ->where('quote_asset', 'USDT')
+                ->orderBy('symbol')
+                ->limit(500)
+                ->get(),
+            'runs' => CryptoScanRun::with('watchlist')->latest()->limit(30)->get(),
+            'assetCount' => CryptoAsset::where('status', 'TRADING')
+                ->where('quote_asset', 'USDT')
+                ->count(),
+        ]);
     }
-    public function syncAssets()
+
+    public function syncAssets(CryptoScanService $service)
     {
-        return redirect()->route('admin.crypto.index')->with('message', 'Use the Swing Filter sync button.')->with('status', 'info');
+        try {
+            $count = $service->syncSpotAssets();
+
+            return back()
+                ->with('message', "Binance Spot assets synchronized: {$count} USDT pairs.")
+                ->with('status', 'success');
+        } catch (Throwable $e) {
+            report($e);
+
+            return back()
+                ->with('message', 'Unable to synchronize Binance Spot assets: ' . $e->getMessage())
+                ->with('status', 'error');
+        }
     }
-    public function storeWatchlist(Request $request, SwingEligibilityJsonStorage $swing)
+
+    public function storeWatchlist(Request $request)
     {
-        $symbols = collect($swing->readAssets()['eligible_assets'] ?? [])->pluck('symbol')->filter()->values();
-        $eligibleIds = CryptoAsset::whereIn('symbol', $symbols)->where('status', 'TRADING')->pluck('id')->all();
-        $data = $request->validate(['name' => ['required', 'string', 'max:120'], 'asset_ids' => ['required', 'array', 'min:1'], 'asset_ids.*' => ['integer', 'distinct', Rule::in($eligibleIds)]]);
-        $watchlist = CryptoWatchlist::create(['name' => $data['name'], 'user_id' => auth('admin')->id()]);
+        $data = $request->validate([
+            'name' => ['required', 'string', 'max:120'],
+            'asset_ids' => ['required', 'array', 'min:1'],
+            'asset_ids.*' => [
+                'integer',
+                'distinct',
+                Rule::exists('crypto_assets', 'id')->where('status', 'TRADING')->where('quote_asset', 'USDT'),
+            ],
+        ]);
+
+        $watchlist = CryptoWatchlist::create([
+            'name' => $data['name'],
+            'user_id' => auth('admin')->id(),
+        ]);
+
         $pivot = [];
-        foreach (array_values($data['asset_ids']) as $position => $id)
+        foreach (array_values($data['asset_ids']) as $position => $id) {
             $pivot[$id] = ['position' => $position];
+        }
         $watchlist->assets()->sync($pivot);
-        return redirect()->route('admin.crypto.index')->with('message', 'Crypto watchlist created.')->with('status', 'success');
+
+        return redirect()->route('admin.crypto.index')
+            ->with('message', 'Crypto watchlist created.')
+            ->with('status', 'success');
     }
+
     public function run(int $id, CryptoScanService $service)
     {
         try {
             $run = $service->run($id);
-            return redirect()->route('admin.crypto.show', $run->uuid)->with('message', 'Crypto Spot scan completed.')->with('status', 'success');
+
+            return redirect()->route('admin.crypto.show', $run->uuid)
+                ->with('message', 'Crypto Spot scan completed.')
+                ->with('status', 'success');
         } catch (Throwable $e) {
             report($e);
-            return back()->with('message', 'Crypto scan failed: ' . $e->getMessage())->with('status', 'error');
+
+            return back()
+                ->with('message', 'Crypto scan failed: ' . $e->getMessage())
+                ->with('status', 'error');
         }
     }
+
     public function show(string $uuid, CryptoJsonStorageService $storage)
     {
-        $run = CryptoScanRun::with(['watchlist', 'results.asset'])->where('uuid', $uuid)->firstOrFail();
+        $run = CryptoScanRun::with(['watchlist', 'results.asset'])
+            ->where('uuid', $uuid)
+            ->firstOrFail();
+
         $json = $run->results_path ? $storage->read($run->results_path) : null;
-        $all = $run->results()->with('asset')->orderByRaw("CASE state WHEN 'accepted' THEN 0 WHEN 'rejected' THEN 1 ELSE 2 END")->orderByDesc('opportunity_score')->get();
-        $accepted = $all->where('state', 'accepted')->values();
-        return view('admin.crypto.show', ['run' => $run, 'results' => $accepted->isNotEmpty() ? $accepted : $all, 'hasConfirmedEntry' => $accepted->isNotEmpty(), 'jsonResults' => $json['results'] ?? []]);
+
+        $allResults = $run->results()->with('asset')
+            ->orderByRaw("CASE state WHEN 'accepted' THEN 0 WHEN 'rejected' THEN 1 ELSE 2 END")
+            ->orderByDesc('opportunity_score')
+            ->get();
+
+        $acceptedResults = $allResults->where('state', 'accepted')->values();
+
+        return view('admin.crypto.show', [
+            'run' => $run,
+            'results' => $acceptedResults->isNotEmpty() ? $acceptedResults : $allResults,
+            'hasConfirmedEntry' => $acceptedResults->isNotEmpty(),
+            'jsonResults' => $json['results'] ?? [],
+        ]);
     }
+
     public function destroy(string $uuid, CryptoJsonStorageService $storage)
     {
         $run = CryptoScanRun::where('uuid', $uuid)->firstOrFail();
-        $path = $run->results_path ?: $run->metadata_path;
-        if ($path)
-            $storage->deleteScanFile($path);
+        $filePath = $run->results_path ?: $run->metadata_path;
+
+        if ($filePath) {
+            $storage->deleteScanFile($filePath);
+        }
+
         $run->delete();
-        return redirect()->route('admin.crypto.index')->with('message', 'Scan JSON file and database records deleted.')->with('status', 'success');
+
+        return redirect()->route('admin.crypto.index')
+            ->with('message', 'Scan JSON file and its database records deleted.')
+            ->with('status', 'success');
     }
 }
